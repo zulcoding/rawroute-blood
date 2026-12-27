@@ -6,11 +6,16 @@ Production gateway stays Bun 1.5 AOT (ther12k/rawroute); Rust kernel in
 zulcoding/rawroute-rs.
 
 ## What it does
-- `GET /api/live`
-- `POST /v1/responses` — forwards body bytes to upstream
-  `http://127.0.0.1:18099/v1/responses` via `http.Client.Reactor`
-  (keep-alive pooling), returns response bytes + `x-rawroute-path: passthrough`.
-  Buffered execute, not chunk streaming yet.
+Tuned on anomalyco/blood `examples/llm-gateway` primitives (adopted
+2026-12-27): one reactor thread owns sockets (`BoundServer`/`Exchange`/
+`BodyPlan.Worker`), `WorkerPool` (<=4 workers) only describes the upstream
+call and returns `Outcome.Pipe`, `PipeLane.Live` splices upstream->client
+streaming (no buffering), `ClientTimeout.streaming()` idle-only 60s,
+`HostLookup.Cached` (5m) + prewarm.
+- `GET /api/live` answered on reactor
+- `POST /v1/responses`, `POST /v1/chat/completions` — body + Authorization
+  forwarded to `http://127.0.0.1:18099`, response streamed chunk-by-chunk.
+  Note: Pipe splices upstream headers, so no `x-rawroute-path` injection yet.
 
 ## Build (verified Oracle arm64, Ubuntu 24.04 container, clang 18)
 Blood 0.0.24 (#65b46083) via official installer, SHA-verified.
@@ -33,3 +38,13 @@ upstream. Neon High verdict: Keep Bun 86 / Rust now 68 / Blood prod 22.
 Streaming chunk passthrough (http.HttpStream/Client.open), header isolation
 (cookie/set-cookie), retryable contract, env-configured upstream/port,
 WorkerPool tuning, chat/models routes.
+
+## Tuning re-bench 2026-12-27 (contaminated box, honest caveat)
+Tuned binary 2.23MB, `blood check` PASS first try, smoke live+SSE stream ok,
+workers=4. First tuned run: c1 p50 1.386/1.421, c10 13.34, c50 57.0/77.3,
+mem 4.1MB; old buffered same session c1 1.180, c10 9.45, c50 52.6/87.1,
+mem 1.16MB. Later interleaved A/B under load 3.0 on 2 cores (other benches
+running) reversed: tuned c1 2.60/2.86 c10 14.7 vs old c1 4.87 c10 23.3.
+Conclusion: this fixture/box cannot rank buffered vs pipe; pipe architecture
+is kept for slow-SSE semantics (llm-gateway 1024-stream design), quiet-box
+re-bench still owed. Workers=2 was worse/noisy, kept 4.

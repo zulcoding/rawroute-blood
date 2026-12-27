@@ -1,37 +1,143 @@
+/// RawRoute Blood passthrough kernel, tuned on anomalyco/blood
+/// examples/llm-gateway primitives: one reactor thread owns sockets,
+/// WorkerPool (<=4) only describes the upstream call and returns
+/// Outcome.Pipe, PipeLane.Live splices upstream->client streaming,
+/// ClientTimeout.streaming() idle-only (60s), HostLookup.Cached+prewarm.
+/// Routes: GET /api/live (reactor), POST /v1/responses and
+/// POST /v1/chat/completions (worker -> pipe, body+Authorization forwarded).
 namespace gw
 
-layer App.Gw: http.App needs { http.Client } {
+priv const ROUTE_RESPONSES: u32 = 1
+priv const ROUTE_CHAT: u32 = 2
+priv const ROUTE_HEALTH: u32 = 3
+priv const UPSTREAM: str = "http://127.0.0.1:18099"
+priv const PORT: u16 = 18084
+priv const STREAMS: u64 = 1024
+priv const DEFAULT_WORKERS: u64 = 4
+priv const HOST_TTL_NS: u64 = 300_000_000_000
+
+priv struct Stop {
+    message: str,
+}
+
+priv layer Exchange.Gateway: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/api/live", 0)?
-        b.add(.Post, "/v1/responses", 1)?
+        b.add_with_plan(http.Method.Post, "/v1/responses", ROUTE_RESPONSES, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/api/live", ROUTE_HEALTH, http.BodyPlan.Discard)?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        match req.route_id {
-            1 => {
-                let body = req.body_bytes().to_vec()
-                let upstream = http.ClientRequest.post("http://127.0.0.1:18099/v1/responses")
-                    .with_bytes_body(move body)
-                let sent = try { http.Client.execute(upstream)? } catch {
-                    _ => return http.Response.text(502, "upstream error\n")
-                }
-                let resp = http.Response.bytes(sent.status, sent.bytes().to_vec())
-                resp.content_type = "text/event-stream"
-                resp.headers = "x-rawroute-path: passthrough\r\n"
-                resp
-            }
-            _ => http.Response.text(200, "{\"status\":\"ok\",\"service\":\"blood-gateway\"}")
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_HEALTH {
+            http.Outcome.Reply(http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"blood-gateway\"}"))
+        } else {
+            http.Outcome.Reply(http.Response.status(meta.match_status))
         }
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    let cfg = http.ClientReactorConfig.default()
-        .with_allow_http(true)
-        .with_allow_private_ips(true)
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(cfg), App.Gw } {
-        std.sys.Stdio.eprintln("blood gateway on 18084")
-        http.serve(18084)?
+/// Runs on a worker, free again as soon as it returns: reactor drives stream.
+priv layer WorkerHandler.Gateway: http.WorkerHandler {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        try {
+            let request = upstream_request(meta.route_id, req)?
+            http.Outcome.Pipe { upstream: move request }
+        } catch {
+            _ => http.Outcome.Reply(http.Response.status(400u16)),
+        }
+    }
+}
+
+priv fn upstream_request(route: u32, req: http.Request) -> http.ClientRequest
+    fails { http.InvalidHeader, std.Malformed }
+{
+    let path = if route == ROUTE_CHAT { "/v1/chat/completions" } else { "/v1/responses" }
+    let body = req.body_bytes().to_vec()
+    let out = http.ClientRequest.post("$UPSTREAM$path").with_bytes_body(move body)
+    if req.header("Authorization") is .Some(credentials) {
+        out = out.with_header("Authorization", credentials)?
+    }
+    out.with_timeout(http.ClientTimeout.streaming())
+}
+
+priv fn resolve_workers() -> u64 needs { std.tasks.Tasks } {
+    let limit = http.WorkerPool.max_workers()
+    let threads = std.tasks.Tasks.carrier_limit()
+    let free = if threads > 2 { threads - 2 } else { 1 }
+    std.num.min(DEFAULT_WORKERS, std.num.min(limit, free))
+}
+
+priv fn run_gateway(move srv: http.BoundServer, pool: http.WorkerPool)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { Stop }
+{
+    let pipe = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: STREAMS + 64,
+    }
+    let fault: str = provide { http.SseHub.None, WorkerHandler.Gateway } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind",
+                        _ => "two routes conflict",
+                    }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail Stop { message: "the gateway stopped: $fault" } }
+}
+
+priv fn serve() -> u8
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    http.HostLookup.prewarm(["127.0.0.1"]) catch {
+        _ => fail Stop { message: "could not resolve 127.0.0.1" },
+    }
+    let workers = resolve_workers()
+    let config = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: STREAMS + 64 },
+        workers,
+    }
+    let pool = http.WorkerPool.new(config) catch {
+        http.WorkerLimitExceeded { requested, limit } => fail Stop { message: "$requested workers is above this host's limit of $limit" },
+    }
+    defer pool.release()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: PORT, max_conns: STREAMS + 128 }) catch {
+        e => fail Stop { message: "could not listen: $e" },
+    }
+    defer handle.release()
+    std.sys.Stdio.eprintln("blood gateway on $PORT workers=$workers upstream=$UPSTREAM")
+    run_gateway(move srv, pool)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, std.tasks.PoolTasks } {
+        try {
+            provide { http.HostLookup.Cached(HOST_TTL_NS) } {
+                serve()?
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blood gateway: could not start host cache: $kind")
+                2
+            },
+            Stop { message } => {
+                std.sys.Stdio.eprintln("blood gateway: $message")
+                2
+            },
+        }
     }
 }
