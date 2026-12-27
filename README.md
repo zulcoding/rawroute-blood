@@ -54,3 +54,20 @@ BloodJS v0.5.1 native embed, routing fixture: host call avg 11.7-13.6us p50 ~11u
 in-JS loop 4.2-5.4us/decision, VM 1.76MB, binary 2.75MB — same band as Rust
 QuickJS (CI 5.5us, varza lane 14us, different hosts). Full report in
 rawroute-rust/bloodjs-bench.md (Muse workspace).
+
+## Full-layer slice 2026-12-27 (provisional, pending Neon design)
+Auth (dummy gateway keys), in-memory budget reserve (integer micro-units,
+Mutex-atomic; low key: 5 admitted then 429), BloodJS routing rule choosing
+candidate (fresh SandboxHost per request — host is not Shareable/Portable,
+pooling blocked), batched JSONL usage (flush every 32 / GET /api/flush),
+retryable contract on local failures (401/429 = 0, 502 = 1), static
+/v1/models, request header allowlist (Cookie/forwarded dropped, gateway
+key replaced with dummy upstream credential). Pipe response headers are
+spliced upstream: Set-Cookie cannot be stripped / x-rawroute-* cannot be
+injected on piped responses yet. Reactor Buffer-plan variant hit a
+pkg/http uring lowering bug; Worker plan is the working shape.
+Binary 4.79MB, `blood check` PASS, smoke all routes + invalid auth/budget.
+Bench Oracle arm64 n=1000, load ~1.9, direct c1 p50 0.86 same session:
+full c1 p50 1.539/1.546 (repeat), c10 8.895, c50 44.534 p99 70.29,
+rps c50 1059, mem 3.03MB. Vs kernel Blood 1.21-1.26 and RawRoute full
+AOT 4.18-4.24 c1: full layer adds ~+0.3ms, stays near kernel.

@@ -1,0 +1,11 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang curl ca-certificates git
+      - run: curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/install.sh && sh /tmp/install.sh
+      - run: export PATH="$HOME/.blood/bin:$PATH" && blood --version && blood pkg lock && blood check
+      - run: export PATH="$HOME/.blood/bin:$PATH" && blood build --release --opt 3 -o /tmp/blood-gw && ls -la /tmp/blood-gw
