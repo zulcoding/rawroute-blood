@@ -48,3 +48,9 @@ running) reversed: tuned c1 2.60/2.86 c10 14.7 vs old c1 4.87 c10 23.3.
 Conclusion: this fixture/box cannot rank buffered vs pipe; pipe architecture
 is kept for slow-SSE semantics (llm-gateway 1024-stream design), quiet-box
 re-bench still owed. Workers=2 was worse/noisy, kept 4.
+
+## BloodJS rule bench 2026-12-27
+BloodJS v0.5.1 native embed, routing fixture: host call avg 11.7-13.6us p50 ~11us,
+in-JS loop 4.2-5.4us/decision, VM 1.76MB, binary 2.75MB — same band as Rust
+QuickJS (CI 5.5us, varza lane 14us, different hosts). Full report in
+rawroute-rust/bloodjs-bench.md (Muse workspace).
