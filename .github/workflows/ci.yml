@@ -9,15 +9,40 @@ jobs:
       - run: curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh -o /tmp/install.sh && sh /tmp/install.sh --version 0.0.24
       - run: export PATH="$HOME/.blood/bin:$PATH" && blood --version | grep -F 0.0.24 && blood pkg lock && blood check
       - run: export PATH="$HOME/.blood/bin:$PATH" && blood build --release --opt 3 -o /tmp/blood-gw && ls -la /tmp/blood-gw
-      - name: Smoke gateway
+      - name: Run gateway contract harness
         run: |
-          export PATH="$HOME/.blood/bin:$PATH"
+          # The harness subsumes smoke and must own a fresh budget ledger and usage file.
+          cd "$(mktemp -d "$RUNNER_TEMP/blood-contract.XXXXXX")"
           /tmp/blood-gw &
           gateway_pid=$!
           trap 'kill "$gateway_pid" 2>/dev/null || true; wait "$gateway_pid" 2>/dev/null || true' EXIT
-          for attempt in $(seq 1 50); do
-            if curl -fsS http://127.0.0.1:18084/api/live >/dev/null; then break; fi
-            sleep 0.2
-          done
-          curl -fsS http://127.0.0.1:18084/api/live >/dev/null
-          python3 scripts/smoke.py
+          python3 "$GITHUB_WORKSPACE/scripts/contract_harness.py" --output "$RUNNER_TEMP/contract-baseline.json"
+      - name: Verify contract baseline
+        if: ${{ always() }}
+        run: |
+          test -s "$RUNNER_TEMP/contract-baseline.json"
+          python3 -I - "$RUNNER_TEMP/contract-baseline.json" <<'PY'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as artifact:
+                  report = json.load(artifact)
+              cases = report["cases"]
+              expected = {"live", "models_ok", "models_bad", "responses_bad",
+                          "responses_forward", "chat_forward", "low_key_budget", "flush_usage"}
+              assert set(cases) == expected and all(case["pass"] is True for case in cases.values())
+              counts = report["counts"]
+              assert counts["total"] == counts["passed"] == len(expected) and counts["failed"] == 0
+              assert type(counts["usage_rows"]) is int and counts["usage_rows"] > 0
+          except (AssertionError, AttributeError, KeyError, OSError, TypeError, ValueError):
+              sys.exit("Contract baseline is invalid or has failing cases; see artifact")
+          print("Contract baseline verified: all cases passed")
+          PY
+      - name: Upload contract baseline
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-baseline
+          path: ${{ runner.temp }}/contract-baseline.json
+          if-no-files-found: error
