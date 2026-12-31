@@ -75,7 +75,9 @@ rawroute-rust/bloodjs-bench.md (Muse workspace).
 Auth (dummy gateway keys), in-memory budget reserve (integer micro-units,
 Mutex-atomic; low key: 5 admitted then 429), BloodJS routing rule choosing
 candidate (fresh SandboxHost per request — host is not Shareable/Portable,
-pooling blocked), batched JSONL usage (flush every 32 / GET /api/flush),
+pooling blocked), batched JSONL usage (flush every 32 / GET /api/flush);
+append runs synchronously in the calling worker at threshold or explicit
+flush, so batching reduces frequency but does not eliminate blocking,
 retryable contract on local failures (401/429 = 0, 502 = 1), static
 /v1/models, request header allowlist (Cookie/forwarded dropped, gateway
 key replaced with dummy upstream credential). Pipe response headers are

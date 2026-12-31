@@ -2,8 +2,10 @@
 /// tuned pipe reactor (llm-gateway primitives) + in-memory gateway-key
 /// auth, in-memory budget (integer micro-units, Mutex-atomic reserve),
 /// BloodJS routing rule choosing the upstream candidate, batched JSONL
-/// usage append (flush every 32 records, never per-request blocking),
-/// retryable contract on local failures, static /v1/models.
+/// usage append (flush every 32 records); append runs synchronously in the
+/// calling worker at threshold/explicit flush, so batching reduces frequency
+/// but does not eliminate blocking. Retryable contract on local failures,
+/// static /v1/models.
 /// Header isolation: inbound gateway Authorization is consumed for auth and
 /// replaced upstream with a dummy credential; only Content-Type, Accept,
 /// OpenAI-Beta, and x-rawroute-candidate are forwarded/added. PipeLane.Live
