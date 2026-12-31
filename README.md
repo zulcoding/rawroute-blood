@@ -2,7 +2,8 @@
 
 Experimental Blood-language passthrough kernel for RawRoute. Spike only —
 Blood is pre-alpha (pinned at 0.0.24), TLS/crypto unaudited, adoption WATCH.
-Tracks zulcoding/rawroute-blood issue #2.
+Tracks zulcoding/rawroute-blood issue #2. See the [contract baseline and Bun
+parity limits](docs/contract-parity.md) for issue #3 and how to run the harness.
 Production gateway stays Bun 1.5 AOT (ther12k/rawroute); Rust kernel in
 zulcoding/rawroute-rs.
 
