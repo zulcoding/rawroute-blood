@@ -4,11 +4,15 @@
 /// BloodJS routing rule choosing the upstream candidate, batched JSONL
 /// usage append (flush every 32 records, never per-request blocking),
 /// retryable contract on local failures, static /v1/models.
-/// Header isolation: request side is an allowlist (client Cookie /
-/// forwarded / hop-by-hop never reach upstream; gateway key is replaced
-/// with a dummy upstream credential). Response side is spliced by
-/// PipeLane.Live, so upstream Set-Cookie cannot be stripped yet and
-/// x-rawroute-* cannot be injected on piped responses — documented limit.
+/// Header isolation: inbound gateway Authorization is consumed for auth and
+/// replaced upstream with a dummy credential; only Content-Type, Accept,
+/// OpenAI-Beta, and x-rawroute-candidate are forwarded/added. PipeLane.Live
+/// splices response headers: Set-Cookie, WWW-Authenticate, CORS, and
+/// hop-by-hop headers cannot be stripped and x-rawroute-* cannot be injected.
+/// Parity deltas: CTX_JSON is static, candidates share UPSTREAM (only dummy
+/// credential/candidate header differ), gateway keys are hardcoded, a fresh
+/// BloodJS host is made per request, budget is in-memory/reset on restart,
+/// and usage append errors are swallowed (lossy).
 namespace gw
 
 priv const ROUTE_RESPONSES: u32 = 1
@@ -16,13 +20,14 @@ priv const ROUTE_CHAT: u32 = 2
 priv const ROUTE_HEALTH: u32 = 3
 priv const ROUTE_MODELS: u32 = 4
 priv const ROUTE_FLUSH: u32 = 5
+// CONFIG: loopback spike settings; env externalization is the next slice.
 priv const UPSTREAM: str = "http://127.0.0.1:18099"
 priv const PORT: u16 = 18084
 priv const STREAMS: u64 = 1024
 priv const DEFAULT_WORKERS: u64 = 4
-priv const HOST_TTL_NS: u64 = 300_000_000_000
 priv const COST_MICRO: u64 = 1000
 priv const FLUSH_EVERY: u64 = 32
+priv const HOST_TTL_NS: u64 = 300_000_000_000
 
 /// Dummy gateway keys (spike config; real keys never in repo).
 priv fn key_limit(key: str) -> u64 {
@@ -114,7 +119,7 @@ priv layer Exchange.Gateway: http.Exchange needs { Ledger } {
 
 pub shareable service Ledger {
     fn admit(key: str) -> u64;
-    fn record(key: str, candidate: str, route: u32);
+    fn record(key_idx: u64, candidate: str, route: u32);
     fn flush();
 }
 
@@ -134,10 +139,10 @@ priv layer Ledger.Live: Ledger needs { std.sys.Fs } {
         }
     }
 
-    fn record(key: str, candidate: str, route: u32) {
+    fn record(key_idx: u64, candidate: str, route: u32) {
         let payload: str = state.with { mut s =>
             s.seq = s.seq + 1
-            s.buffer.push("{\"seq\":${s.seq},\"key\":\"$key\",\"candidate\":\"$candidate\",\"route\":$route,\"cost_micro\":$COST_MICRO}\n")
+            s.buffer.push("{\"seq\":${s.seq},\"key_id\":\"key-$key_idx\",\"candidate\":\"$candidate\",\"route\":$route,\"cost_micro\":$COST_MICRO}\n")
             s.pending = s.pending + 1
             if s.pending >= FLUSH_EVERY {
                 let out = s.buffer.clone()
@@ -180,7 +185,7 @@ priv layer WorkerHandler.Gateway: http.WorkerHandler needs { Ledger } {
             owned.val_to_str(r)
         } catch { _ => "" }
         let candidate = if rule_out.contains("api-b") { "api-b" } else { "codex-a" }
-        Ledger.record(key, candidate, meta.route_id)
+        Ledger.record(key_index(key), candidate, meta.route_id)
         try {
             let request = upstream_request(meta.route_id, req, candidate)?
             http.Outcome.Pipe { upstream: move request }
