@@ -1,63 +1,220 @@
-/// RawRoute Blood passthrough kernel, tuned on anomalyco/blood
-/// examples/llm-gateway primitives: one reactor thread owns sockets,
-/// WorkerPool (<=4) only describes the upstream call and returns
-/// Outcome.Pipe, PipeLane.Live splices upstream->client streaming,
-/// ClientTimeout.streaming() idle-only (60s), HostLookup.Cached+prewarm.
-/// Routes: GET /api/live (reactor), POST /v1/responses and
-/// POST /v1/chat/completions (worker -> pipe, body+Authorization forwarded).
+/// RawRoute Blood full-layer slice (provisional, pending Neon design):
+/// tuned pipe reactor (llm-gateway primitives) + in-memory gateway-key
+/// auth, in-memory budget (integer micro-units, Mutex-atomic reserve),
+/// BloodJS routing rule choosing the upstream candidate, batched JSONL
+/// usage append (flush every 32 records); append runs synchronously in the
+/// calling worker at threshold/explicit flush, so batching reduces frequency
+/// but does not eliminate blocking. Retryable contract on local failures,
+/// static /v1/models.
+/// Header isolation: inbound gateway Authorization is consumed for auth and
+/// replaced upstream with a dummy credential; only Content-Type, Accept,
+/// OpenAI-Beta, and x-rawroute-candidate are forwarded/added. PipeLane.Live
+/// splices response headers: Set-Cookie, WWW-Authenticate, CORS, and
+/// hop-by-hop headers cannot be stripped and x-rawroute-* cannot be injected.
+/// Parity deltas: CTX_JSON is static, candidates share UPSTREAM (only dummy
+/// credential/candidate header differ), gateway keys are hardcoded, a fresh
+/// BloodJS host is made per request, budget is in-memory/reset on restart,
+/// and usage append errors are swallowed (lossy).
 namespace gw
 
 priv const ROUTE_RESPONSES: u32 = 1
 priv const ROUTE_CHAT: u32 = 2
 priv const ROUTE_HEALTH: u32 = 3
+priv const ROUTE_MODELS: u32 = 4
+priv const ROUTE_FLUSH: u32 = 5
+// CONFIG: loopback spike settings; env externalization is the next slice.
 priv const UPSTREAM: str = "http://127.0.0.1:18099"
 priv const PORT: u16 = 18084
 priv const STREAMS: u64 = 1024
 priv const DEFAULT_WORKERS: u64 = 4
+priv const COST_MICRO: u64 = 1000
+priv const FLUSH_EVERY: u64 = 32
 priv const HOST_TTL_NS: u64 = 300_000_000_000
 
-priv struct Stop {
-    message: str,
+/// Dummy gateway keys (spike config; real keys never in repo).
+priv fn key_limit(key: str) -> u64 {
+    if key == "sk-blood-dev" { 10_000_000 } else if key == "sk-blood-low" { 5_000 } else { 0 }
+}
+priv fn key_index(key: str) -> u64 {
+    if key == "sk-blood-low" { 1 } else { 0 }
 }
 
-priv layer Exchange.Gateway: http.Exchange {
+priv const RULE_JS: str = """
+globalThis.route = function(ctxJson) {
+  const ctx = JSON.parse(ctxJson);
+  let best = null;
+  for (const c of ctx.candidates) {
+    const w = c.cache_affinity * 100 + c.quota_remaining * 10 - c.failure_rate * 50;
+    if (best === null || w > best.weight) best = { id: c.id, weight: w };
+  }
+  return JSON.stringify(best);
+};
+"""
+priv const CTX_JSON: str = "{\"workspace_id\":\"ws-dev\",\"model\":\"gpt-6.2-sol\",\"session_hash\":\"sess-1\",\"candidates\":[{\"id\":\"codex-a\",\"cache_affinity\":0.95,\"quota_remaining\":0.6,\"failure_rate\":0.01},{\"id\":\"api-b\",\"cache_affinity\":0.0,\"quota_remaining\":0.9,\"failure_rate\":0.0}]}"
+
+priv struct LedgerState {
+    spent0: u64,
+    spent1: u64,
+    buffer: str,
+    pending: u64,
+    seq: u64,
+}
+
+
+priv fn make_host() -> bloodjs.SandboxHost {
+    let opts: bloodjs.SandboxOptions = bloodjs.SandboxOptions.default()
+    opts.step_budget = 1_000_000u64
+    opts.memory_limit = 16u64 * 1024u64 * 1024u64
+    let host: bloodjs.SandboxHost = bloodjs.SandboxHost.new(opts)
+    let _ = try { host.eval_sync("routing.js", RULE_JS)? } catch { _ => 0u64 }
+    host
+}
+
+priv const USAGE_PATH: str = "usage.jsonl"
+
+priv fn append_usage(payload: str) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(USAGE_PATH, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, payload)?
+    } catch { _ => {} }
+}
+
+priv fn json_reply(status: u16, move body: str, retryable: str) -> http.Outcome {
+    let resp = http.Response.text(status, move body)
+    resp.content_type = "application/json"
+    resp.headers = "x-rawroute-retryable: $retryable\r\nx-rawroute-path: blood-full\r\n"
+    http.Outcome.Reply(resp)
+}
+
+
+
+priv layer Exchange.Gateway: http.Exchange needs { Ledger } {
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Post, "/v1/responses", ROUTE_RESPONSES, http.BodyPlan.Worker {})?
         b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker {})?
         b.add_with_plan(http.Method.Get, "/api/live", ROUTE_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/api/flush", ROUTE_FLUSH, http.BodyPlan.Discard)?
     }
 
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == ROUTE_HEALTH {
-            http.Outcome.Reply(http.Response.text(200u16, "{\"status\":\"ok\",\"service\":\"blood-gateway\"}"))
+            json_reply(200u16, "{\"status\":\"ok\",\"service\":\"blood-gateway\"}", "0")
+        } else if meta.route_id == ROUTE_FLUSH {
+            Ledger.flush()
+            json_reply(200u16, "{\"flushed\":true}", "0")
+        } else if meta.route_id == ROUTE_MODELS {
+            let key = req.bearer() ?? ""
+            if key_limit(key) == 0 {
+                json_reply(401u16, "{\"error\":{\"code\":\"invalid_api_key\",\"retryable\":false}}", "0")
+            } else {
+                json_reply(200u16, "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-6.2-sol\",\"object\":\"model\",\"owned_by\":\"rawroute-blood\"}]}", "0")
+            }
         } else {
-            http.Outcome.Reply(http.Response.status(meta.match_status))
+            json_reply(404u16, "{\"error\":{\"code\":\"not_found\",\"retryable\":false}}", "0")
         }
     }
 }
 
-/// Runs on a worker, free again as soon as it returns: reactor drives stream.
-priv layer WorkerHandler.Gateway: http.WorkerHandler {
+
+pub shareable service Ledger {
+    fn admit(key: str) -> u64;
+    fn record(key_idx: u64, candidate: str, route: u32);
+    fn flush();
+}
+
+priv layer Ledger.Live: Ledger needs { std.sys.Fs } {
+    let state: std.sync.Mutex<LedgerState> = std.sync.Mutex.new(LedgerState { spent0: 0, spent1: 0, buffer: "", pending: 0, seq: 0 })
+
+    fn admit(key: str) -> u64 {
+        let limit = key_limit(key)
+        if limit == 0 { return 1 }
+        let idx = key_index(key)
+        state.with { mut s =>
+            let spent = if idx == 1 { s.spent1 } else { s.spent0 }
+            if spent + COST_MICRO > limit { 2 } else {
+                if idx == 1 { s.spent1 = spent + COST_MICRO } else { s.spent0 = spent + COST_MICRO }
+                0
+            }
+        }
+    }
+
+    fn record(key_idx: u64, candidate: str, route: u32) {
+        let payload: str = state.with { mut s =>
+            s.seq = s.seq + 1
+            s.buffer.push("{\"seq\":${s.seq},\"key_id\":\"key-$key_idx\",\"candidate\":\"$candidate\",\"route\":$route,\"cost_micro\":$COST_MICRO}\n")
+            s.pending = s.pending + 1
+            if s.pending >= FLUSH_EVERY {
+                let out = s.buffer.clone()
+                s.buffer = ""
+                s.pending = 0
+                out
+            } else { "" }
+        }
+        if payload.len() > 0 { append_usage(payload) }
+    }
+
+    fn flush() {
+        let payload: str = state.with { mut s =>
+            let out = s.buffer.clone()
+            s.buffer = ""
+            s.pending = 0
+            out
+        }
+        if payload.len() > 0 { append_usage(payload) }
+    }
+}
+
+priv layer WorkerHandler.Gateway: http.WorkerHandler needs { Ledger } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let key = req.bearer() ?? ""
+        let verdict = Ledger.admit(key)
+        if verdict == 1 {
+            return json_reply(401u16, "{\"error\":{\"code\":\"invalid_api_key\",\"retryable\":false}}", "0")
+        }
+        if verdict == 2 {
+            return json_reply(429u16, "{\"error\":{\"code\":\"budget_exceeded\",\"retryable\":false}}", "0")
+        }
+        // SandboxHost is not Shareable/Portable, so no pooled host across
+        // workers yet: fresh host per request (documented cost).
+        let owned = make_host()
+        let rule_out: str = try {
+            let v: u64 = owned.make_str(CTX_JSON)?
+            owned.set_global("__ctx", v)?
+            let r: u64 = owned.eval_sync("call.js", "route(globalThis.__ctx)")?
+            owned.val_to_str(r)
+        } catch { _ => "" }
+        let candidate = if rule_out.contains("api-b") { "api-b" } else { "codex-a" }
+        Ledger.record(key_index(key), candidate, meta.route_id)
         try {
-            let request = upstream_request(meta.route_id, req)?
+            let request = upstream_request(meta.route_id, req, candidate)?
             http.Outcome.Pipe { upstream: move request }
         } catch {
-            _ => http.Outcome.Reply(http.Response.status(400u16)),
+            _ => json_reply(502u16, "{\"error\":{\"code\":\"upstream_unavailable\",\"retryable\":true}}", "1"),
         }
     }
 }
 
-priv fn upstream_request(route: u32, req: http.Request) -> http.ClientRequest
+priv fn upstream_request(route: u32, req: http.Request, candidate: str) -> http.ClientRequest
     fails { http.InvalidHeader, std.Malformed }
 {
     let path = if route == ROUTE_CHAT { "/v1/chat/completions" } else { "/v1/responses" }
     let body = req.body_bytes().to_vec()
     let out = http.ClientRequest.post("$UPSTREAM$path").with_bytes_body(move body)
-    if req.header("Authorization") is .Some(credentials) {
-        out = out.with_header("Authorization", credentials)?
-    }
+    // Allowlist only: Cookie/forwarded/hop-by-hop/client markers dropped;
+    // gateway key replaced with dummy upstream credential per candidate.
+    out = out.with_header("Authorization", "Bearer upstream-dummy-$candidate")?
+    out = out.with_header("x-rawroute-candidate", candidate)?
+    if req.header("Content-Type") is .Some(v) { out = out.with_header("Content-Type", v)? }
+    if req.header("Accept") is .Some(v) { out = out.with_header("Accept", v)? }
+    if req.header("OpenAI-Beta") is .Some(v) { out = out.with_header("OpenAI-Beta", v)? }
     out.with_timeout(http.ClientTimeout.streaming())
+}
+
+priv struct Stop {
+    message: str,
 }
 
 priv fn resolve_workers() -> u64 needs { std.tasks.Tasks } {
@@ -68,38 +225,38 @@ priv fn resolve_workers() -> u64 needs { std.tasks.Tasks } {
 }
 
 priv fn run_gateway(move srv: http.BoundServer, pool: http.WorkerPool)
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Fs }
     fails { Stop }
 {
     let pipe = http.PipeConfig {
         client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
         max_in_flight: STREAMS + 64,
     }
-    let fault: str = provide { http.SseHub.None, WorkerHandler.Gateway } {
-        scope {
-            let workers = fork { pool.run() }
-            defer pool.close()
-            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
-                    try {
-                        srv.run()?
-                        ""
-                    } catch {
-                        std.sys.IoError { kind, .. } => "$kind",
-                        _ => "two routes conflict",
+    let fault: str = provide { Ledger.Live, http.SseHub.None, WorkerHandler.Gateway } {
+            scope {
+                let workers = fork { pool.run() }
+                defer pool.close()
+                let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                    provide { Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
+                        try {
+                            srv.run()?
+                            ""
+                        } catch {
+                            std.sys.IoError { kind, .. } => "$kind",
+                            _ => "two routes conflict",
+                        }
                     }
                 }
+                pool.close()
+                workers.join_ok()
+                ended
             }
-            pool.close()
-            workers.join_ok()
-            ended
-        }
     }
     if fault.len() > 0 { fail Stop { message: "the gateway stopped: $fault" } }
 }
 
 priv fn serve() -> u8
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs }
     fails { Stop }
 {
     http.HostLookup.prewarm(["127.0.0.1"]) catch {

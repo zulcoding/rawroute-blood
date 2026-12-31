@@ -1,0 +1,23 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang curl ca-certificates git
+      - run: curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh -o /tmp/install.sh && sh /tmp/install.sh --version 0.0.24
+      - run: export PATH="$HOME/.blood/bin:$PATH" && blood --version | grep -F 0.0.24 && blood pkg lock && blood check
+      - run: export PATH="$HOME/.blood/bin:$PATH" && blood build --release --opt 3 -o /tmp/blood-gw && ls -la /tmp/blood-gw
+      - name: Smoke gateway
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          /tmp/blood-gw &
+          gateway_pid=$!
+          trap 'kill "$gateway_pid" 2>/dev/null || true; wait "$gateway_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:18084/api/live >/dev/null; then break; fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18084/api/live >/dev/null
+          python3 scripts/smoke.py
